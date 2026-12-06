@@ -12,6 +12,7 @@ Needs Go 1.27 or later.
 
 ```sh
 make test      # go vet + go test -race
+make lint      # staticcheck, every check
 make build     # ./bin/sweep
 make release   # dist/sweep-darwin-arm64
 make demo      # re-record demo/sweep.gif for the README (needs vhs)
@@ -42,6 +43,7 @@ cd ~/sweep-playground && ~/path/to/sweep/bin/sweep -n
 | `term.go` | Scan status line, colors, terminal checks |
 | `tui.go` | The interactive screen: list (by project with t), keys, key list, drawing, confirm dialog |
 | `upgrade.go` | `sweep upgrade` and the new-version check (at most once a day; off with `SWEEP_NO_UPDATE_CHECK=1`) |
+| `internal/sweep/doc.go` | What the package does |
 | `internal/sweep/targets.conf` | Built-in target lists, embedded in the binary |
 | `internal/sweep/targets.go` | Parsing and validating `targets.conf` and the user's config |
 | `internal/sweep/guard.go` | Which folders sweep refuses to run in |
