@@ -352,3 +352,19 @@ func TestTrackedTargetsIgnoreCase(t *testing.T) {
 		t.Errorf("without git: %v, want nil (keep everything)", got)
 	}
 }
+
+// With GIT_FLUSH=0 inherited, the check-ignore that stays running for a
+// scan would hold its answers back, and every question would wait for the
+// timeout before falling back to a new git each time.
+func TestCheckIgnoreAnswersWithGitFlushOff(t *testing.T) {
+	t.Setenv("GIT_FLUSH", "0")
+	_, root := build(t, "root/proj/dist/a.js", "root/proj/README", "root/proj/.gitignore")
+	proj := filepath.Join(root, "proj")
+	must(t, os.WriteFile(filepath.Join(proj, ".gitignore"), []byte("dist/\n"), 0o644))
+	gitRepo(t, proj, "README", ".gitignore")
+	r := &repo{top: proj}
+	defer r.stop()
+	if pattern, ok := r.ask("dist"); !ok || pattern != "dist/" {
+		t.Errorf("ask(dist) = %q, %v; want the rule dist/", pattern, ok)
+	}
+}

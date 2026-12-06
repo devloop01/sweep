@@ -139,12 +139,17 @@ var repoEnv = []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CO
 // whatever the environment says: with GIT_DIR or GIT_INDEX_FILE inherited,
 // git would answer for some other repository, where the folder's files
 // aren't tracked.
+//
+// GIT_FLUSH=1 makes git write each answer out at once: the check-ignore
+// that stays running for a scan (see ask) waits for one answer per
+// question, and with GIT_FLUSH=0 inherited git would hold them back until
+// the timeout.
 func git(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
-		return slices.Contains(repoEnv, name)
-	})
+		return slices.Contains(repoEnv, name) || name == "GIT_FLUSH"
+	}), "GIT_FLUSH=1")
 	return cmd
 }
 
