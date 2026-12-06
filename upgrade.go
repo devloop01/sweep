@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,6 +42,41 @@ func latest(base string) (string, error) {
 	tag := path.Base(resp.Header.Get("Location"))
 	if !releaseTag.MatchString(tag) {
 		return "", fmt.Errorf("couldn't read the latest version from %s", base)
+	}
+	return tag, nil
+}
+
+// checkEvery is how often the new-version check asks GitHub; in between,
+// it uses the answer it saved.
+const checkEvery = 24 * time.Hour
+
+// lastCheck is what the new-version check saves between runs.
+type lastCheck struct {
+	At  time.Time `json:"at"`
+	Tag string    `json:"tag"`
+}
+
+// latestCached is ask (normally latest) at most once every checkEvery: its
+// answer is saved at path and reused until then, so sweep doesn't go to
+// GitHub on every run. A failed ask isn't saved, so the next run tries
+// again. A saved time in the future (the clock was changed) doesn't count.
+// path "" means nothing is saved.
+func latestCached(path string, now time.Time, ask func() (string, error)) (string, error) {
+	if path != "" {
+		var c lastCheck
+		if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &c) == nil && releaseTag.MatchString(c.Tag) {
+			if age := now.Sub(c.At); age >= 0 && age < checkEvery {
+				return c.Tag, nil
+			}
+		}
+	}
+	tag, err := ask()
+	if err != nil || path == "" {
+		return tag, err
+	}
+	b, _ := json.Marshal(lastCheck{now, tag})
+	if os.MkdirAll(filepath.Dir(path), 0o755) == nil {
+		os.WriteFile(path, append(b, '\n'), 0o644) // failing only means asking again next time
 	}
 	return tag, nil
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestNewer(t *testing.T) {
@@ -81,5 +82,44 @@ func TestUpgrade(t *testing.T) {
 				t.Errorf("left files behind: %v", entries)
 			}
 		})
+	}
+}
+
+// The new-version check asks GitHub at most once a day: the answer is
+// saved and reused until then. A failed check isn't saved, and a saved
+// time in the future, or a broken file, means asking again.
+func TestLatestCached(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sweep", "latest.json")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	asked := 0
+	reply, fail := "v1.0.0", false
+	ask := func() (string, error) {
+		asked++
+		if fail {
+			return "", io.ErrUnexpectedEOF
+		}
+		return reply, nil
+	}
+	check := func(at time.Time, wantTag string, wantAsked int) {
+		t.Helper()
+		tag, err := latestCached(path, at, ask)
+		if tag != wantTag || asked != wantAsked {
+			t.Errorf("at %v: %q (err %v), asked %d times; want %q, %d", at, tag, err, asked, wantTag, wantAsked)
+		}
+	}
+	check(now, "v1.0.0", 1) // nothing saved yet
+	reply = "v1.1.0"
+	check(now.Add(23*time.Hour), "v1.0.0", 1) // 23 hours old: reused
+	check(now.Add(25*time.Hour), "v1.1.0", 2) // a day old: asked again, and saved
+	check(now.Add(26*time.Hour), "v1.1.0", 2) // the new answer is reused
+	check(now.Add(-time.Hour), "v1.1.0", 3)   // saved "in the future": the clock moved back
+	fail = true
+	check(now.Add(60*time.Hour), "", 4) // a failure isn't saved...
+	fail = false
+	check(now.Add(60*time.Hour), "v1.1.0", 5) // ...so the next run asks again
+	os.WriteFile(path, []byte("not json"), 0o644)
+	check(now.Add(60*time.Hour), "v1.1.0", 6)
+	if tag, _ := latestCached("", now, ask); tag != "v1.1.0" || asked != 7 {
+		t.Errorf("no path: %q, asked %d", tag, asked)
 	}
 }
