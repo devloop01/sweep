@@ -3,12 +3,14 @@
 package sweep
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -394,5 +396,49 @@ func TestFindTrashOnAnotherVolume(t *testing.T) {
 	moved, errs := Remove(open(t, code), tg, scanned(code, tg, 4), 4, trash)
 	if len(moved) != 1 || len(errs) != 0 || !exists(filepath.Join(trash, "code › web › node_modules/pkg")) {
 		t.Errorf("moved %v, errs %v, Trash holds %q", moved, errs, inTrash(t, trash))
+	}
+}
+
+// RemoveEach reports every candidate exactly once: nil when it's in the
+// Trash, ErrChanged when the re-check keeps it. In one repo, folders git
+// tracks files in are kept although the scan listed them.
+func TestRemoveEachReportsEveryCandidate(t *testing.T) {
+	_, root := build(t, "root/a/node_modules/f", "root/b/node_modules/f", "root/c/node_modules/f",
+		"root/repo/README", "root/repo/p1/dist/x.js", "root/repo/p2/dist/x.js", "root/repo/.gitignore")
+	repo := filepath.Join(root, "repo")
+	must(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("dist/\n"), 0o644))
+	gitRepo(t, repo, "README", ".gitignore")
+	tg := DefaultTargets()
+	cands := scanned(root, tg, 4)
+	if len(cands) != 5 {
+		t.Fatalf("listed %v, want 5 folders", cands)
+	}
+	// Since the scan: b is marked to be left alone, and git tracks a file in p2's dist.
+	must(t, os.WriteFile(filepath.Join(root, "b/node_modules", IgnoreFile), nil, 0o644))
+	gitRepo(t, repo, "-f", "p2/dist/x.js")
+
+	var mu sync.Mutex
+	got := map[string]error{}
+	RemoveEach(open(t, root), tg, cands, 2, newTrash(t), func(i int, err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if _, twice := got[cands[i].Path]; twice {
+			t.Errorf("%s reported twice", cands[i].Path)
+		}
+		got[cands[i].Path] = err
+	})
+	for _, c := range cands {
+		err, ok := got[c.Path]
+		rel, _ := filepath.Rel(root, c.Path)
+		switch kept := rel == "b/node_modules" || rel == "repo/p2/dist"; {
+		case !ok:
+			t.Errorf("%s not reported", rel)
+		case kept && !errors.Is(err, ErrChanged):
+			t.Errorf("%s: %v, want ErrChanged", rel, err)
+		case kept && !exists(c.Path):
+			t.Errorf("%s was moved", rel)
+		case !kept && (err != nil || exists(c.Path)):
+			t.Errorf("%s: %v, still there: %v", rel, err, exists(c.Path))
+		}
 	}
 }

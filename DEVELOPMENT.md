@@ -79,7 +79,8 @@ Every rule has tests. When in doubt, sweep skips a folder rather than deleting i
   repo, git isn't run and those four are kept, since without git there's no
   way to tell they're only build output. Kept folders aren't listed; sweep
   prints how many it skipped. Checked during the scan and again before
-  deleting.
+  deleting, when git is asked afresh, once per repository for each batch
+  of folders being deleted.
 - **`.sweepignore`.** A folder containing an entry with this name is never
   entered, and a target containing one is skipped. The walk skips marked
   folders, and the re-check before delete looks for a marker at every level
@@ -122,8 +123,10 @@ Every rule has tests. When in doubt, sweep skips a folder rather than deleting i
   re-sorts, the cursor and selections stay on their folders, not rows;
   until the first key the cursor stays on the top row. Finished deletions
   are matched by path. Anything typed before the screen opens is discarded.
-  Deletions run in the background, at most one per CPU; quitting waits for
-  them, also on SIGTERM and SIGHUP. Bubble Tea restores the terminal on
+  Folders found while scanning are queued and added in batches, so the
+  list is sorted once per batch, not once per folder. The folders of one
+  confirm go to `RemoveEach` together and run in the background, at most
+  one per CPU; quitting waits for them, also on SIGTERM and SIGHUP. Bubble Tea restores the terminal on
   every exit.
 - **Prompt** (stdin a terminal but stdout not). Only `y`/`yes` proceeds.
   Piped input cancels unless `--yes` is given.
