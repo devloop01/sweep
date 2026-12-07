@@ -32,13 +32,29 @@ jobs:
         with:
           subject-path: dist/sweep-darwin-arm64
       - name: Write release notes
-        # Commit subjects since the last final release (pre-releases skipped).
+        # The tag's "## vX.Y.Z" section of CHANGELOG.md, whole line matched,
+        # up to the next "## " line, without blank lines at either end. With
+        # no section (a pre-release, or one forgotten), the commit subjects
+        # since the last final release (pre-releases skipped), and a warning.
         run: |
           prev=$(git describe --tags --abbrev=0 --exclude='*-*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          changes=$(awk -v h="## $GITHUB_REF_NAME" '
+            $0 == h { on = 1; next }
+            on && /^## / { exit }
+            on { line[++n] = $0 }
+            END {
+              i = 1; while (i <= n && line[i] == "") i++
+              while (n >= i && line[n] == "") n--
+              for (; i <= n; i++) print line[i]
+            }' CHANGELOG.md)
+          if [ -z "$changes" ]; then
+            echo "::warning::CHANGELOG.md has no '## $GITHUB_REF_NAME' section; the notes list commit subjects instead."
+            changes=$(git log --no-merges --format='- %s' ${prev:+"$prev.."}"$GITHUB_REF_NAME")
+          fi
           {
             echo "## Changes"
             echo
-            git log --no-merges --format='- %s' ${prev:+"$prev.."}"$GITHUB_REF_NAME"
+            echo "$changes"
             echo
             echo "## Install"
             echo
@@ -46,6 +62,8 @@ jobs:
             echo "curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh"
             echo "# or: go install github.com/$GITHUB_REPOSITORY@$GITHUB_REF_NAME"
             echo '```'
+            echo
+            echo 'Already have sweep? Run `sweep upgrade`.'
             if [ -n "$prev" ]; then
               echo
               echo "**Full changelog:** https://github.com/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME"
