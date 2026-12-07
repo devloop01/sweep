@@ -52,6 +52,7 @@ cd ~/sweep-playground && ~/path/to/sweep/bin/sweep -n
 | `internal/sweep/project.go` | Which project a folder belongs to, for grouping on the screen |
 | `internal/sweep/remove.go` | Moving the vetted folders to the Trash, or deleting them, through an `os.Root` |
 | `internal/sweep/trash.go` | Finding the Trash (`FindTrash`), naming folders in it, and the move itself |
+| `CHANGELOG.md` | What changed in each release; each section is that release's notes |
 | `install.sh` | The `curl … \| sh` installer |
 
 ## Safety rules
@@ -182,19 +183,26 @@ each month when one of them has a new version.
 
 ## Releasing
 
-Push a tag and GitHub Actions does the rest: it runs the tests, builds
-`sweep-darwin-arm64`, checks that it reports the tag's version, writes
-`SHA256SUMS`, attests the build, and publishes the release. The release notes
-list the commit messages since the last release, plus install commands, so
-write commit subjects you'd be happy to see there. You can edit the notes on
-GitHub afterwards.
+First add a `## v0.4.0` section to `CHANGELOG.md`, saying what changed for
+people who use sweep, and merge it to `main` like any other change. Then tag
+that commit on `main`:
 
 ```sh
 git tag -a v0.4.0 -m v0.4.0 && git push origin v0.4.0
 ```
 
+GitHub Actions does the rest: it runs the tests, builds `sweep-darwin-arm64`,
+checks that it reports the tag's version, writes `SHA256SUMS`, attests the
+build, and publishes the release. The release notes are the tag's
+`CHANGELOG.md` section, plus install commands and a link to the full list of
+commits. The workflow reads `CHANGELOG.md` as it is at the tag, so a section
+merged after tagging is missed. Without a section, the notes list the commit
+subjects since the last release instead, and the run shows a warning. You can
+still edit the notes on GitHub afterwards.
+
 A tag with a `-`, like `v0.4.0-rc.1`, becomes a pre-release, which the
-installer and `go install …@latest` ignore. Use one to try a release first,
+installer and `go install …@latest` ignore. Its notes are the commit
+subjects, since no `CHANGELOG.md` section has its exact name. Use one to try a release first,
 then delete it with `gh release delete v0.4.0-rc.1 --cleanup-tag`.
 
 ### Verifying a release binary
