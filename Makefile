@@ -1,10 +1,18 @@
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: test build release demo
+STATICCHECK := honnef.co/go/tools/cmd/staticcheck@2026.2.2
+
+.PHONY: test lint build release demo
 
 test:
 	go vet ./... && go test -race ./...
+
+# staticcheck: likely bugs, dead code and deprecated APIs that go vet misses.
+# Built with this module's Go: by itself go run picks the older Go that
+# staticcheck asks for, which can't read this module.
+lint:
+	GOTOOLCHAIN=$$(go env GOVERSION) go run $(STATICCHECK) -checks all ./...
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o bin/sweep .

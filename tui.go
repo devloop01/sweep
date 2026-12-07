@@ -5,6 +5,7 @@ package main
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -165,13 +167,14 @@ type screen struct {
 		row string
 		at  time.Time
 	}
-	finding  bool   // package caches are still being looked for
-	onCaches bool   // the caches tab (2) is open, not the folders tab (1)
-	cleared  int64  // bytes clearing caches freed
-	free     int64  // free space on DIR's disk, 0 if unknown
-	disk     int64  // DIR's disk size, 0 if unknown
-	dir      string // DIR as shown in the frame's title, printable
-	yes      bool   // the dialog's Move to Trash button has focus (Cancel does at first)
+	finding  bool            // package caches are still being looked for
+	onCaches bool            // the caches tab (2) is open, not the folders tab (1)
+	cleared  int64           // bytes clearing caches freed
+	free     int64           // free space on DIR's disk, 0 if unknown
+	disk     int64           // DIR's disk size, 0 if unknown
+	dir      string          // DIR as shown in the frame's title, printable
+	yes      bool            // the dialog's Move to Trash button has focus (Cancel does at first)
+	listed   map[string]bool // every item's path, so none is listed twice
 }
 
 // moveButton is the label of the dialog's button that goes ahead.
@@ -185,30 +188,53 @@ func (s *screen) add(c sweep.Candidate, path string) { s.addIn(c, path, nil) }
 
 // addIn adds a folder that belongs to project p, listed under its name.
 func (s *screen) addIn(c sweep.Candidate, path string, p *project) {
-	it := item{cand: c, path: path, proj: p}
-	if p != nil {
-		rel, _ := filepath.Rel(p.Dir, c.Path)
-		it.sub = printable(rel)
+	s.addAll([]found{{c, path, p}})
+}
+
+// addAll adds folders the scan found, sorting the list once for all of
+// them: a scan can find thousands, faster than the list could be sorted
+// for each.
+func (s *screen) addAll(fs []found) {
+	for _, f := range fs {
+		it := item{cand: f.cand, path: f.path, proj: f.proj}
+		if f.proj != nil {
+			rel, _ := filepath.Rel(f.proj.Dir, f.cand.Path)
+			it.sub = printable(rel)
+		}
+		s.put(it)
 	}
+	if len(fs) > 0 {
+		s.sort()
+	}
+}
+
+// put lists it, unless an item with its path already is: a folder the scan
+// found and a package cache can be the same folder (DIR inside a cache, or
+// a cache moved into DIR), and it must be listed, and acted on, only once.
+func (s *screen) put(it item) bool {
+	if s.listed[it.cand.Path] {
+		return false
+	}
+	if s.listed == nil {
+		s.listed = map[string]bool{}
+	}
+	s.listed[it.cand.Path] = true
 	s.items = append(s.items, it)
-	s.total += c.Size
-	s.sort()
+	s.total += it.cand.Size
+	return true
 }
 
 // addCache lists a package manager's cache, in the caches tab.
 func (s *screen) addCache(c sweep.Cache) {
-	if s.find(c.Dir) >= 0 {
-		return // DIR is inside a cache, and the scan already listed it
-	}
 	where := c.Dir
 	if home, err := os.UserHomeDir(); err == nil {
 		if rel, err := filepath.Rel(home, c.Dir); err == nil && filepath.IsLocal(rel) {
 			where = "~/" + rel
 		}
 	}
-	s.addIn(sweep.Candidate{Path: c.Dir, Size: c.Size}, c.Name+" · "+printable(where), nil)
-	s.items[s.find(c.Dir)].cache = &c
-	s.sort() // again, now it's known to be a cache: it moves to its tab
+	if s.put(item{cand: sweep.Candidate{Path: c.Dir, Size: c.Size}, path: c.Name + " · " + printable(where), cache: &c}) {
+		s.sort()
+	}
 }
 
 // finish takes the scan's final sizes (hard links counted once) and how
@@ -471,8 +497,16 @@ func (s *screen) answer(k string) (del []sweep.Candidate) {
 		if !s.yes && k == "enter" {
 			break
 		}
+		at := make(map[string]int, len(s.items)) // s.find for each would be slow for thousands
+		for i, it := range s.items {
+			at[it.cand.Path] = i
+		}
 		for _, p := range s.ask {
-			if it := &s.items[s.find(p)]; it.state == ready {
+			i, ok := at[p]
+			if !ok {
+				continue
+			}
+			if it := &s.items[i]; it.state == ready {
 				it.state, it.selected = deleting, false
 				s.deletions++
 				del = append(del, it.cand)
@@ -1199,13 +1233,48 @@ func interactive(e env, r *os.Root, t sweep.Targets, root, trash string) int {
 	return 0
 }
 
+// found is a folder the scan found, ready to list.
+type found struct {
+	cand sweep.Candidate
+	path string
+	proj *project
+}
+
+// foundQueue holds the folders the scan found until the screen takes them.
+// The scan finds folders faster than the screen could sort its list for
+// each one, so the screen takes whatever has piled up in one go, and at
+// most one of the scan's workers waits for the screen at a time.
+type foundQueue struct {
+	mu    sync.Mutex
+	items []found
+	sent  bool // a foundMsg is on its way: the screen will take what's here
+}
+
+// push queues f. It reports whether the screen must be told (with a
+// foundMsg): only when it isn't already about to take the queue.
+func (q *foundQueue) push(f found) (tell bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.items = append(q.items, f)
+	tell, q.sent = !q.sent, true
+	return tell
+}
+
+// take empties the queue; the next push tells the screen again.
+func (q *foundQueue) take() []found {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	fs := q.items
+	q.items, q.sent = nil, false
+	return fs
+}
+
 // Messages the scan, deletions and signals send to the screen.
 type (
-	foundMsg struct {
-		cand sweep.Candidate
-		path string
-		proj *project
-	}
+	foundMsg      struct{} // folders are waiting in the model's foundQueue
 	cacheMsg      struct{ c sweep.Cache }
 	cachesDoneMsg struct{}
 	scanDoneMsg   struct {
@@ -1222,8 +1291,12 @@ type model struct {
 	e        env
 	w, h     int
 	progress *sweep.Progress
-	remove   func(sweep.Candidate) result // a folder, to the Trash
-	clean    func(sweep.Cache) result     // a package cache, cleared by its tool
+	found    *foundQueue
+	// remove moves folders to the Trash, calling each with how each went,
+	// as soon as it's known (from other goroutines).
+	remove   func(cs []sweep.Candidate, each func(result))
+	clean    func(sweep.Cache) result // a package cache, cleared by its tool
+	send     func(tea.Msg)            // delivers a message from a running command: the program's Send
 	spin     spinner.Model
 	spinning bool // a spinner tick is pending
 	dark     bool // the terminal's background, once it has said
@@ -1260,18 +1333,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.s.helping = false // the key list closes on any key, as it says
 			break               // other keys do nothing, not even unpin the cursor
 		}
-		for _, c := range m.s.key(k) {
-			cmds = append(cmds, m.run(c))
-		}
+		cmds = append(cmds, m.start(m.s.key(k))...)
 		if p := m.s.reveal; p != "" {
 			m.s.reveal = ""
 			cmds = append(cmds, func() tea.Msg { exec.Command("open", "-R", p).Run(); return nil })
 		}
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft {
-			for _, c := range m.s.click(msg.X, msg.Y) {
-				cmds = append(cmds, m.run(c))
-			}
+			cmds = append(cmds, m.start(m.s.click(msg.X, msg.Y))...)
 		}
 	case tea.MouseWheelMsg:
 		if m.s.ask == nil && !m.s.helping {
@@ -1285,8 +1354,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 	case foundMsg:
-		m.s.addIn(msg.cand, msg.path, msg.proj)
+		m.s.addAll(m.found.take())
 	case scanDoneMsg:
+		m.s.addAll(m.found.take()) // all found before the scan ended; none must miss its final size
 		m.s.finish(msg.cands, msg.kept)
 
 		if m.e.afterScan != nil {
@@ -1335,14 +1405,35 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// run starts deleting c: a package cache is cleared by its tool, a folder
-// goes to the Trash. Never the other way round.
-func (m *model) run(c sweep.Candidate) tea.Cmd {
-	if i := m.s.find(c.Path); i >= 0 && m.s.items[i].cache != nil {
-		cc := *m.s.items[i].cache
-		return func() tea.Msg { return m.clean(cc) }
+// start starts deleting del: each package cache is cleared by its tool,
+// and the folders go to the Trash together, so the re-check before the
+// move asks git once per repository for all of them. Never the other way
+// round.
+func (m *model) start(del []sweep.Candidate) (cmds []tea.Cmd) {
+	if len(del) == 0 {
+		return nil
 	}
-	return func() tea.Msg { return m.remove(c) }
+	caches := map[string]sweep.Cache{}
+	for _, it := range m.s.items {
+		if it.cache != nil {
+			caches[it.cand.Path] = *it.cache
+		}
+	}
+	var folders []sweep.Candidate
+	for _, c := range del {
+		if cc, ok := caches[c.Path]; ok {
+			cmds = append(cmds, func() tea.Msg { return m.clean(cc) })
+		} else {
+			folders = append(folders, c)
+		}
+	}
+	if len(folders) > 0 {
+		cmds = append(cmds, func() tea.Msg {
+			m.remove(folders, func(r result) { m.send(r) })
+			return nil
+		})
+	}
+	return cmds
 }
 
 func (m *model) View() tea.View {
@@ -1366,19 +1457,19 @@ func runScreen(e env, s *screen, r *os.Root, t sweep.Targets, root, trash string
 			s.dir = "~/" + printable(rel)
 		}
 	}
-	m := &model{s: s, e: e, w: w, h: h, dark: true, progress: &sweep.Progress{}, spin: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(lipgloss.NewStyle().Foreground(accent))), remove: func(c sweep.Candidate) result {
+	var batches sync.Mutex // one batch of folders at a time, each up to e.workers at once
+	m := &model{s: s, e: e, w: w, h: h, dark: true, progress: &sweep.Progress{}, found: &foundQueue{}, spin: spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(lipgloss.NewStyle().Foreground(accent))), remove: func(cs []sweep.Candidate, each func(result)) {
 		sem <- struct{}{}
 		defer func() { <-sem }()
-		deleted, errs := sweep.Remove(r, t, []sweep.Candidate{c}, 1, trash)
-		var err error
-		switch {
-		case len(errs) > 0:
-			err = errs[0]
-		case len(deleted) == 0:
-			rel, _ := filepath.Rel(root, c.Path)
-			err = fmt.Errorf("kept %s: it changed since the scan", printable(rel))
-		}
-		return result{path: c.Path, err: err, free: diskFree(root)}
+		batches.Lock()
+		defer batches.Unlock()
+		sweep.RemoveEach(r, t, cs, e.workers, trash, func(i int, err error) {
+			if errors.Is(err, sweep.ErrChanged) {
+				rel, _ := filepath.Rel(root, cs[i].Path)
+				err = fmt.Errorf("kept %s: %w", printable(rel), err)
+			}
+			each(result{path: cs[i].Path, err: err, free: diskFree(root)})
+		})
 	}, clean: func(c sweep.Cache) result {
 		sem <- struct{}{}
 		defer func() { <-sem }()
@@ -1391,6 +1482,7 @@ func runScreen(e env, s *screen, r *os.Root, t sweep.Targets, root, trash string
 	// Bubble Tea stops reading quietly at end of input (a hung-up terminal
 	// whose SIGHUP never came); make it a quit, which waits for deletions.
 	var p *tea.Program
+	m.send = func(msg tea.Msg) { p.Send(msg) }
 	quit := func() { p.Send(signalMsg{}) }
 	var in io.Reader = quitOnEOF{e.stdin, quit}
 	if f, ok := e.stdin.(*os.File); ok {
@@ -1414,7 +1506,9 @@ func runScreen(e env, s *screen, r *os.Root, t sweep.Targets, root, trash string
 	var finder sweep.Finder // one per scan, so each folder's files are read once
 	m.progress.OnFound = func(c sweep.Candidate) {
 		rel, _ := filepath.Rel(root, c.Path)
-		p.Send(foundMsg{c, printable(rel), projectOf(&finder, root, c.Path)})
+		if m.found.push(found{c, printable(rel), projectOf(&finder, root, c.Path)}) {
+			p.Send(foundMsg{})
+		}
 	}
 	go func() {
 		cands, kept := sweep.Scan(root, t, e.workers, m.progress)

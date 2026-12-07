@@ -894,11 +894,24 @@ func TestCachesTab(t *testing.T) {
 	var removed []string
 	var cleaned []string
 	m := &model{s: newScreen(2), progress: &sweep.Progress{},
-		remove: func(c sweep.Candidate) result { removed = append(removed, c.Path); return result{path: c.Path} },
+		remove: func(cs []sweep.Candidate, each func(result)) {
+			for _, c := range cs {
+				removed = append(removed, c.Path)
+				each(result{path: c.Path})
+			}
+		},
 		clean: func(c sweep.Cache) result {
 			cleaned = append(cleaned, c.Dir)
 			return result{path: c.Dir, cache: true, freed: c.Size}
 		},
+	}
+	m.send = func(msg tea.Msg) { m.Update(msg) }
+	runAll := func(del []sweep.Candidate) {
+		for _, cmd := range m.start(del) {
+			if msg := cmd(); msg != nil {
+				m.Update(msg)
+			}
+		}
 	}
 	s := m.s
 	s.moved = true
@@ -924,9 +937,7 @@ func TestCachesTab(t *testing.T) {
 		t.Fatalf("d in the folders tab asked about %q", s.ask)
 	}
 	s.yes = true
-	for _, c := range s.answer("enter") {
-		m.Update(m.run(c)())
-	}
+	runAll(s.answer("enter"))
 	if len(removed) != 2 || len(cleaned) != 0 {
 		t.Fatalf("folders tab: removed %v, cleaned %v", removed, cleaned)
 	}
@@ -941,9 +952,7 @@ func TestCachesTab(t *testing.T) {
 		}
 	}
 	s.yes = true
-	for _, c := range s.answer("enter") {
-		m.Update(m.run(c)())
-	}
+	runAll(s.answer("enter"))
 	if !slices.Equal(cleaned, []string{"/home/Library/Caches/go-build"}) || len(removed) != 2 {
 		t.Fatalf("caches tab: removed %v, cleaned %v", removed, cleaned)
 	}
@@ -996,5 +1005,51 @@ func TestEmptyScanWaitsForCaches(t *testing.T) {
 	m2.Update(cachesDoneMsg{})
 	if !m2.s.quitting {
 		t.Error("nothing at all found, but the screen stays open")
+	}
+}
+
+// Folders the scan finds wait in a queue: the screen is told once, takes
+// all that piled up, and sorts once. The scan's end takes any still
+// waiting, so none misses its final size.
+func TestFoundQueue(t *testing.T) {
+	q := &foundQueue{}
+	m := &model{s: &screen{scanning: true}, progress: &sweep.Progress{}, found: q, answered: true}
+	if !q.push(found{cand: sweep.Candidate{Path: "/r/a", Size: 1}, path: "a"}) {
+		t.Error("the first folder didn't tell the screen")
+	}
+	if q.push(found{cand: sweep.Candidate{Path: "/r/b", Size: 2}, path: "b"}) {
+		t.Error("the second folder told the screen again before it took the first")
+	}
+	m.Update(foundMsg{})
+	if len(m.s.items) != 2 || m.s.items[0].path != "b" {
+		t.Fatalf("after one foundMsg: %+v, want b then a", m.s.items)
+	}
+	if !q.push(found{cand: sweep.Candidate{Path: "/r/c", Size: 3}, path: "c"}) {
+		t.Error("a folder after the screen took the queue didn't tell it")
+	}
+	m.Update(scanDoneMsg{cands: []sweep.Candidate{{Path: "/r/a", Size: 1}, {Path: "/r/b", Size: 2}, {Path: "/r/c", Size: 1}}, kept: 0})
+	if i := m.s.find("/r/c"); i < 0 || m.s.items[i].cand.Size != 1 || m.s.scanning || m.s.total != 4 {
+		t.Errorf("after the scan: %+v, total %d", m.s.items, m.s.total)
+	}
+	m.Update(foundMsg{}) // a late one finds the queue empty
+	if len(m.s.items) != 3 {
+		t.Errorf("%d items, want 3", len(m.s.items))
+	}
+}
+
+// A package cache that's also a folder the scan found is listed once, as
+// whichever came first, so d can't hand it to both the Trash and a clean
+// command.
+func TestPathListedOnce(t *testing.T) {
+	s := &screen{}
+	s.addCache(sweep.Cache{Name: "npm", Dir: "/r/cache", Size: 5})
+	s.add(sweep.Candidate{Path: "/r/cache", Size: 5}, "cache")
+	s.add(sweep.Candidate{Path: "/r/node_modules", Size: 3}, "node_modules")
+	s.addCache(sweep.Cache{Name: "npm", Dir: "/r/node_modules", Size: 3})
+	if len(s.items) != 2 || s.total != 8 {
+		t.Fatalf("%d items, total %d; want 2 and 8", len(s.items), s.total)
+	}
+	if s.items[s.find("/r/cache")].cache == nil || s.items[s.find("/r/node_modules")].cache != nil {
+		t.Error("an item changed kind when it was found again")
 	}
 }

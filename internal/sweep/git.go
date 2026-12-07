@@ -139,12 +139,17 @@ var repoEnv = []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CO
 // whatever the environment says: with GIT_DIR or GIT_INDEX_FILE inherited,
 // git would answer for some other repository, where the folder's files
 // aren't tracked.
+//
+// GIT_FLUSH=1 makes git write each answer out at once: the check-ignore
+// that stays running for a scan (see ask) waits for one answer per
+// question, and with GIT_FLUSH=0 inherited git would hold them back until
+// the timeout.
 func git(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(kv string) bool {
 		name, _, _ := strings.Cut(kv, "=")
-		return slices.Contains(repoEnv, name)
-	})
+		return slices.Contains(repoEnv, name) || name == "GIT_FLUSH"
+	}), "GIT_FLUSH=1")
 	return cmd
 }
 
@@ -166,8 +171,9 @@ func repoTop(dir string) (top string, ok bool) {
 // ask about ignore rules, where keep runs git for every folder. In a
 // monorepo with thousands of packages that's two git runs, not thousands.
 //
-// Its answers only decide what the scan lists. Remove asks keep again about
-// each folder, with git's own answer for that folder, before deleting it.
+// A scan's answers only decide what it lists. Remove asks again with a
+// repos of its own, made for that batch of deletions, so git answers for
+// the tree as it is when deleting, not as it was at the scan.
 type repos struct {
 	t    Targets
 	mu   sync.Mutex

@@ -186,6 +186,9 @@ sweep upgrade                                   # sweep also tells you when one 
 rm "$(which sweep)" && rm -rf ~/.local/state/sweep   # uninstall
 ```
 
+sweep checks GitHub for a new release at most once a day, while it runs.
+To turn that off, set `SWEEP_NO_UPDATE_CHECK=1`.
+
 <details>
 <summary>Why the freed space can look smaller than shown</summary>
 

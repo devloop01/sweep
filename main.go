@@ -73,6 +73,9 @@ To change which folders it deletes, list names in
 ~/.config/sweep/targets.conf, one per line (!name to stop deleting one). See
 https://github.com/devloop01/sweep#customize
 
+sweep checks for a new release at most once a day; set
+SWEEP_NO_UPDATE_CHECK=1 to turn that off.
+
 To sweep a folder named upgrade, run sweep ./upgrade.
 `
 
@@ -117,11 +120,14 @@ func main() {
 		return
 	}
 	// Look for a newer release while sweep runs; say so at the end if the
-	// answer is in by then. Never waits, and only for a person at a terminal.
+	// answer is in by then. Never waits, and only for a person at a
+	// terminal. GitHub is asked at most once a day, and not at all with
+	// SWEEP_NO_UPDATE_CHECK set.
 	notice := make(chan string, 1)
-	if _, release := numbers(version); release && isTerminal(os.Stderr) {
+	if _, release := numbers(version); release && isTerminal(os.Stderr) && os.Getenv("SWEEP_NO_UPDATE_CHECK") == "" {
 		go func() {
-			if tag, err := latest(repoURL); err == nil && newer(tag, version) {
+			ask := func() (string, error) { return latest(repoURL) }
+			if tag, err := latestCached(stateFile("latest.json"), time.Now(), ask); err == nil && newer(tag, version) {
 				notice <- fmt.Sprintf("sweep %s is out (you have %s). Run sweep upgrade to update.", tag, version)
 			}
 		}()
@@ -173,17 +179,20 @@ func configPath() string {
 	return filepath.Join(home, ".config", "sweep", "targets.conf")
 }
 
-// statePath is $XDG_STATE_HOME/sweep/screen.json, or
-// ~/.local/state/sweep/screen.json when that isn't set.
-func statePath() string {
+// statePath is where the screen remembers its view: stateFile("screen.json").
+func statePath() string { return stateFile("screen.json") }
+
+// stateFile is $XDG_STATE_HOME/sweep/name, or ~/.local/state/sweep/name
+// when that isn't set; "" if there's no home folder.
+func stateFile(name string) string {
 	if dir := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(dir) {
-		return filepath.Join(dir, "sweep", "screen.json")
+		return filepath.Join(dir, "sweep", name)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".local", "state", "sweep", "screen.json")
+	return filepath.Join(home, ".local", "state", "sweep", name)
 }
 
 // flushTypeahead discards anything typed while scanning, so a "y" and
