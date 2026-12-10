@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -29,8 +30,8 @@ import (
 
 // The interactive screen: it opens at once and fills in while the scan
 // runs. Move with the arrow keys, space or enter selects, d moves the
-// selected folders (or the highlighted one) to the Trash after asking, q
-// quits. screen holds the list and its
+// selected folders (or the highlighted one) to the Trash after asking, /
+// filters the list by name, q quits. screen holds the list and its
 // rules; Bubble Tea (model, below) runs it in the terminal.
 
 type state int
@@ -175,6 +176,8 @@ type screen struct {
 	dir      string          // DIR as shown in the frame's title, printable
 	yes      bool            // the dialog's Move to Trash button has focus (Cancel does at first)
 	listed   map[string]bool // every item's path, so none is listed twice
+	query    string          // the search (/): only folders whose name matches are listed
+	typing   bool            // the search line has focus: keys type into the query
 }
 
 // moveButton is the label of the dialog's button that goes ahead.
@@ -288,9 +291,10 @@ func (s *screen) sort() {
 			byFolder, strings.Compare(a.cand.Path, b.cand.Path))
 	})
 	s.rows = s.rows[:0]
+	shown := s.matcher()
 	for i, it := range s.items {
-		if !s.inTab(it) {
-			continue // caches have no project, so a project's folders stay together
+		if !s.inTab(it) || !shown(it) {
+			continue // caches have no project, and the search matches a whole project, so a project's folders stay together
 		}
 		g := s.group(it)
 		many := n[g] > 1
@@ -310,6 +314,83 @@ func (s *screen) sort() {
 		}
 	case at != "":
 		s.cursor = max(slices.IndexFunc(s.rows, func(r row) bool { return s.rowID(r) == at }), 0)
+	}
+	s.cursor = max(min(s.cursor, len(s.rows)-1), 0)
+}
+
+// matcher is what the search lists: in the project view, the folders of
+// projects whose name matches, else folders whose path does. Every word of
+// the query must be in it, in any case.
+func (s *screen) matcher() func(item) bool {
+	words := strings.Fields(strings.ToLower(s.query))
+	return func(it item) bool {
+		name := it.path
+		if s.tree && it.proj != nil {
+			name = it.proj.name
+		}
+		name = strings.ToLower(name)
+		for _, w := range words {
+			if !strings.Contains(name, w) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// search sets the query and lists what matches, the cursor on the top row.
+func (s *screen) search(q string) {
+	if q == s.query {
+		return
+	}
+	s.query = q
+	s.sort()
+	s.cursor, s.top = 0, 0
+}
+
+// input applies a key while the search line has focus (k is Bubble Tea's
+// name for it, text what it types): the list filters as the query changes.
+// enter keeps the filter and gives the keys back to the list; esc clears it.
+func (s *screen) input(k, text string) {
+	switch k {
+	case "esc":
+		s.typing = false
+		s.search("")
+	case "enter":
+		s.typing = false
+	case "backspace", "ctrl+h":
+		q := []rune(s.query)
+		if len(q) == 0 {
+			s.typing = false // like vim: backspace on an empty search closes it
+			return
+		}
+		s.search(string(q[:len(q)-1]))
+	case "ctrl+w": // the last word
+		q := strings.TrimRightFunc(s.query, unicode.IsSpace)
+		s.search(q[:strings.LastIndexFunc(q, unicode.IsSpace)+1])
+	case "ctrl+u":
+		s.search("")
+	case "up", "ctrl+p":
+		s.key("up")
+	case "down", "ctrl+n":
+		s.key("down")
+	case "pgup", "pgdown":
+		s.key(keyNames[k])
+	case "ctrl+c", "ctrl+d":
+		s.typing = false
+		s.key("interrupt")
+	default:
+		// Typed or pasted text, without control characters (a pasted
+		// newline must not end the search, let alone confirm anything).
+		text = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return -1
+			}
+			return r
+		}, text)
+		if text != "" {
+			s.search(s.query + text)
+		}
 	}
 }
 
@@ -354,14 +435,28 @@ func (s *screen) key(k string) (del []sweep.Candidate) {
 		s.helping = true
 		return nil
 	}
+	if k == "search" {
+		s.typing, s.moved = true, true
+		return nil
+	}
+	if k == "esc" && s.query != "" {
+		s.search("") // esc clears the search first, and quits only after
+		return nil
+	}
 	if k == "quit" || k == "esc" {
 		s.quitting, s.ask = true, nil
 	}
 	if k == "folders" || k == "caches" {
 		if s.onCaches != (k == "caches") {
-			s.onCaches, s.cursor, s.top = k == "caches", 0, 0
+			s.onCaches, s.cursor, s.top, s.query, s.typing = k == "caches", 0, 0, "", false
 			s.sort()
 		}
+		return nil
+	}
+	if len(s.rows) == 0 && k == "tree" && s.query != "" {
+		// Nothing matches in this view; the other may have something.
+		s.tree = !s.tree
+		s.sort()
 		return nil
 	}
 	if len(s.rows) == 0 || k == "yes" || k == "no" || !s.tree && (k == "left" || k == "right" || k == "next" || k == "prev" || k == "fold") {
@@ -394,9 +489,12 @@ func (s *screen) key(k string) (del []sweep.Candidate) {
 	case "all":
 		// Select every folder still there, or unselect all if they all are.
 		// Only the open tab: caches are never picked along with folders.
-		all := !slices.ContainsFunc(s.items, func(it item) bool { return s.inTab(it) && it.state == ready && !it.selected })
+		// And only what the search lists; others keep their selection.
+		match := s.matcher()
+		shown := func(it item) bool { return s.inTab(it) && match(it) }
+		all := !slices.ContainsFunc(s.items, func(it item) bool { return shown(it) && it.state == ready && !it.selected })
 		for i := range s.items {
-			if s.inTab(s.items[i]) {
+			if shown(s.items[i]) {
 				s.items[i].selected = !all && s.items[i].state == ready
 			}
 		}
@@ -901,6 +999,10 @@ func (s *screen) view(l look, w, h int) []string {
 	if len(s.rows) == 0 {
 		var why string
 		switch {
+		case s.query != "" && s.tree && !s.onCaches:
+			why = "No project's name matches. Press t to search folder paths."
+		case s.query != "":
+			why = "Nothing matches. Press esc to clear the search."
 		case s.onCaches && s.finding:
 			why = "Looking for package caches…"
 		case s.onCaches:
@@ -941,6 +1043,12 @@ func (s *screen) view(l look, w, h int) []string {
 		status = warn.Render("Selected " + folders(nsel) + ", " + human(selSize))
 	case s.freed > 0:
 		status = good.Render("Moved "+human(s.freed)+" to the Trash") + faint.Render(" · empty it to get the space back")
+	}
+	if line := s.searchLine(); line != "" {
+		if status != "" {
+			line += faint.Render(" · ")
+		}
+		status = line + status
 	}
 	if roomy {
 		lines = append(lines, frameBottom(status, w))
@@ -983,6 +1091,45 @@ func (s *screen) view(l look, w, h int) []string {
 		s.drawn.buttons, s.drawn.del, s.drawn.can = y, find(s.goButton()), find("Cancel")
 	}
 	return lines[:min(len(lines), max(h, 1))]
+}
+
+// searchLine shows the search, while typing or once kept with enter: the
+// query, how many folders it lists, and how many selected ones it hides
+// (d still acts on those).
+func (s *screen) searchLine() string {
+	if !s.typing && s.query == "" {
+		return ""
+	}
+	q := lipgloss.NewStyle().Foreground(accent).Bold(true)
+	line := q.Render("/") + strong.Render(printable(s.query))
+	if s.typing {
+		line += q.Render("▏")
+	}
+	match := s.matcher()
+	var n, of, hidden int
+	for _, it := range s.items {
+		if !s.inTab(it) {
+			continue
+		}
+		of++
+		switch {
+		case match(it):
+			n++
+		case it.selected:
+			hidden++
+		}
+	}
+	what := "folders"
+	if s.tree && !s.onCaches {
+		what = "folders, by project name"
+	}
+	if s.query != "" {
+		line += faint.Render(fmt.Sprintf(" · %d of %d %s", n, of, what))
+	}
+	if hidden > 0 {
+		line += warn.Render(fmt.Sprintf(" · %d selected not shown", hidden))
+	}
+	return line
 }
 
 // dialog is the confirm box drawn over the list.
@@ -1112,7 +1259,9 @@ func keyList(l look) string {
 		{"tab ⇧tab", "next or previous project"},
 		{"c", "collapse or open all projects"},
 		{"o", "show the folder in Finder"},
-		{"q esc", "quit"},
+		{"/", "search: type to filter, enter to keep, esc to clear"},
+		{"", "(by project name in the project view, else by path)"},
+		{"q esc", "quit (esc clears a search first)"},
 	} {
 		if i > 0 {
 			b.WriteString("\n")
@@ -1128,9 +1277,12 @@ func (s *screen) help(l look, w int) string {
 	hm := help.New()
 	hm.Styles = help.DefaultStyles(l.dark)
 	hm.SetWidth(w - 1)
+	show := func(k, desc string) key.Binding { return key.NewBinding(key.WithKeys(k), key.WithHelp(k, desc)) }
 	if s.ask != nil {
-		show := func(k, desc string) key.Binding { return key.NewBinding(key.WithKeys(k), key.WithHelp(k, desc)) }
 		return hm.ShortHelpView([]key.Binding{show("←→", "choose"), show("enter", "confirm"), show("y", "trash"), show("n", "cancel")})
+	}
+	if s.typing {
+		return clip(hm.ShortHelpView([]key.Binding{show("type", "to filter"), show("↑↓", "move"), show("enter", "done"), show("esc", "clear"), show("⌫", "delete a letter")}), w-1)
 	}
 	canSelect := len(s.rows) > 0 && slices.ContainsFunc(s.under(), func(i int) bool { return s.items[i].state == ready })
 	nsel := 0
@@ -1158,9 +1310,12 @@ func (s *screen) help(l look, w int) string {
 		bind("a", "all", !s.tree && slices.ContainsFunc(s.items, func(it item) bool { return it.state == ready }), "all"),
 		bind("c", "fold all", s.tree && slices.ContainsFunc(s.rows, func(r row) bool { return r.head }), "fold"),
 		bind("d", s.dWord(), !s.quitting && (nsel > 0 || canSelect), "delete"),
-		bind("2", "caches", !s.onCaches, "caches"),
-		bind("1", "folders", s.onCaches, "folders"),
-		bind("t", "projects", !s.onCaches && len(s.rows) > 0, "tree"),
+		// The tabs above the list show 1 and 2 when there's room for them.
+		bind("2", "caches", !s.onCaches && s.drawn.tabs < 0, "caches"),
+		bind("1", "folders", s.onCaches && s.drawn.tabs < 0, "folders"),
+		bind("t", "projects", !s.onCaches && (len(s.rows) > 0 || s.query != ""), "tree"),
+		bind("/", "search", s.query == "" && slices.ContainsFunc(s.items, s.inTab), "search"),
+		bind("esc", "clear", s.query != "", "esc"),
 		bind("?", "help", true, "help"),
 		bind("q", "quit", true, "quit"),
 	}), w-1)
@@ -1314,6 +1469,7 @@ var keyNames = map[string]string{
 	"q": "quit", "esc": "esc", "ctrl+c": "interrupt", "ctrl+d": "interrupt",
 	"left": "left", "h": "left", "right": "right", "l": "right", "tab": "next", "shift+tab": "prev", "c": "fold", "s": "sort",
 	"y": "yes", "n": "no", "t": "tree", "o": "open", "?": "help", "1": "folders", "2": "caches",
+	"/": "search",
 }
 
 // Init asks for the background color. Quitting waits for the answer (up to
@@ -1328,6 +1484,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
+		if m.s.typing {
+			m.s.input(msg.String(), msg.Text) // keys type into the search
+			break
+		}
 		k, ok := keyNames[msg.String()]
 		if !ok {
 			m.s.helping = false // the key list closes on any key, as it says
@@ -1337,6 +1497,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if p := m.s.reveal; p != "" {
 			m.s.reveal = ""
 			cmds = append(cmds, func() tea.Msg { exec.Command("open", "-R", p).Run(); return nil })
+		}
+	case tea.PasteMsg:
+		if m.s.typing { // pasted anywhere else, text does nothing
+			m.s.input("", msg.Content)
 		}
 	case tea.MouseClickMsg:
 		if msg.Button == tea.MouseLeft {

@@ -56,6 +56,7 @@ global caches (see [Package caches](#package-caches)), and `1` to go back.
 | `1` `2` | switch between the folders tab and the package caches tab |
 | `t` | group folders by project |
 | `s` | sort by size, name, or last change |
+| `/` | search: type to filter the list, by project name when grouped by project (`t`), by folder path otherwise. `enter` keeps the filter, `esc` clears it |
 | `?` | show every key |
 | `q` | quit |
 
