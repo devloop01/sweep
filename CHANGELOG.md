@@ -4,6 +4,19 @@ What changed in each release. Each `## vX.Y.Z` section becomes that
 release's notes on GitHub (see DEVELOPMENT.md, Releasing), so write for
 people who use sweep. Inside a section, use bold lines, not `##` headings.
 
+## v1.4.0
+
+**Search**
+- Press `/` and type to filter the list as you type. When folders are grouped by project (`t`), it matches project names; otherwise it matches each folder's path. Case doesn't matter, and several words must all match.
+- `enter` keeps the filter so you can select and delete from it; `esc` clears it. With no search, `esc` quits as before.
+- While you type, every key goes into the search, so a `d` or `y` in a name never deletes anything.
+- `a` selects only what's listed. Folders you selected before searching stay selected and are still moved by `d`; the line under the list says how many are hidden.
+- The key bar no longer shows `1` and `2` when the tabs above the list already do, to make room for `/`.
+
+**Development**
+- Updated Bubble Tea, Bubbles, Lip Gloss and other Go dependencies (#13), and actions/setup-go (#12).
+- Release notes now come from this file (#15).
+
 ## v1.3.0
 
 **Faster with big project folders**

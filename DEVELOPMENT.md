@@ -41,7 +41,7 @@ cd ~/sweep-playground && ~/path/to/sweep/bin/sweep -n
 |---|---|
 | `main.go` | Flags, prompt, output and exit codes |
 | `term.go` | Scan status line, colors, terminal checks |
-| `tui.go` | The interactive screen: list (by project with t), keys, key list, drawing, confirm dialog |
+| `tui.go` | The interactive screen: list (by project with t), search (/), keys, key list, drawing, confirm dialog |
 | `upgrade.go` | `sweep upgrade` and the new-version check (at most once a day; off with `SWEEP_NO_UPDATE_CHECK=1`) |
 | `internal/sweep/doc.go` | What the package does |
 | `internal/sweep/targets.conf` | Built-in target lists, embedded in the binary |
@@ -122,7 +122,12 @@ Every rule has tests. When in doubt, sweep skips a folder rather than deleting i
   goes through the same `Remove` re-check. The dialog keeps the folders'
   paths, so a re-sort while it's open can't change what gets deleted, and
   Cancel has focus first and other keys are ignored, so a held-down `d`
-  never deletes. As the list
+  never deletes. `/` opens a search line that filters the list as you
+  type (by project name in the project view, by path otherwise); while it
+  has focus every key types, so a `d` or `y` in a name never acts, and
+  pasted text only reaches it (control characters dropped). `a` selects
+  only what's listed, but a selection the search hides is kept, and `d`
+  still acts on it; the search line says how many are hidden. As the list
   re-sorts, the cursor and selections stay on their folders, not rows;
   until the first key the cursor stays on the top row. Finished deletions
   are matched by path. Anything typed before the screen opens is discarded.

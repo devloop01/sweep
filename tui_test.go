@@ -1053,3 +1053,187 @@ func TestPathListedOnce(t *testing.T) {
 		t.Error("an item changed kind when it was found again")
 	}
 }
+
+// typed types text into the search line, a key at a time, as Bubble Tea
+// would pass it on.
+func typed(s *screen, text string) {
+	for _, r := range text {
+		k := string(r)
+		if r == ' ' {
+			k = "space"
+		}
+		s.input(k, string(r))
+	}
+}
+
+// shownPaths is the folder of each row, or "project:" and its folder.
+func shownPaths(s *screen) []string {
+	var out []string
+	for _, r := range s.rows {
+		out = append(out, s.rowID(r))
+	}
+	return out
+}
+
+// / filters the list as you type: by path, ignoring case, every word in
+// it. enter keeps the filter, esc clears it before it quits.
+func TestScreenSearch(t *testing.T) {
+	s := &screen{}
+	for _, p := range []string{"web/node_modules", "web/.next", "api/node_modules", "Docs/dist"} {
+		s.add(sweep.Candidate{Path: "/r/" + p, Size: 1}, p)
+	}
+	s.key("search")
+	typed(s, "WEB")
+	if got := shownPaths(s); !slices.Equal(got, []string{"/r/web/.next", "/r/web/node_modules"}) {
+		t.Fatalf("WEB lists %v", got)
+	}
+	// Keys type while the search line has focus: q, d and space don't act.
+	typed(s, " nod")
+	if got := shownPaths(s); s.quitting || s.ask != nil || !slices.Equal(got, []string{"/r/web/node_modules"}) {
+		t.Fatalf("\"WEB nod\" lists %v, quitting %v", got, s.quitting)
+	}
+	for range 4 {
+		s.input("backspace", "")
+	}
+	if s.query != "WEB" || len(s.rows) != 2 {
+		t.Errorf("after ⌫: query %q, %d rows", s.query, len(s.rows))
+	}
+	s.input("ctrl+w", "")
+	typed(s, "o")
+	if s.query != "o" || len(s.rows) != 3 || s.cursor != 0 {
+		t.Errorf("ctrl+w then o: query %q, %d rows, cursor %d", s.query, len(s.rows), s.cursor)
+	}
+	s.input("down", "")
+	s.input("enter", "")
+	if s.typing || s.query != "o" || s.cursor != 1 {
+		t.Fatalf("enter: typing %v, query %q, cursor %d", s.typing, s.query, s.cursor)
+	}
+	// a selects only what's listed; the rest keep their selection.
+	s.items[s.find("/r/web/.next")].selected = true
+	s.key("all")
+	var picked []string
+	for _, it := range s.items {
+		if it.selected {
+			picked = append(picked, it.path)
+		}
+	}
+	slices.Sort(picked)
+	if !slices.Equal(picked, []string{"Docs/dist", "api/node_modules", "web/.next", "web/node_modules"}) {
+		t.Errorf("a selected %v", picked)
+	}
+	s.key("all")
+	if !s.items[s.find("/r/web/.next")].selected || s.items[s.find("/r/Docs/dist")].selected {
+		t.Error("a again should unselect only what's listed")
+	}
+	// A selected folder the search hides is said so, and d still asks about it.
+	s.key("search") // opens on the search kept with enter
+	if s.query != "o" {
+		t.Errorf("/ again opened on %q", s.query)
+	}
+	s.input("ctrl+u", "")
+	typed(s, "doc")
+	s.input("enter", "")
+	if line := escapes.ReplaceAllString(s.searchLine(), ""); line != "/doc · 1 of 4 folders · 1 selected not shown" {
+		t.Errorf("search line %q", line)
+	}
+	s.key("delete")
+	if !slices.Equal(s.ask, []string{"/r/web/.next"}) {
+		t.Errorf("d asked about %v, want the selection", s.ask)
+	}
+	s.key("no")
+	if s.key("esc"); s.quitting || s.query != "" || len(s.rows) != 4 {
+		t.Errorf("esc: quitting %v, query %q, %d rows", s.quitting, s.query, len(s.rows))
+	}
+	if s.key("esc"); !s.quitting {
+		t.Error("esc with no search should quit")
+	}
+}
+
+// Nothing matching shows why, and pasted text can't type a newline.
+func TestScreenSearchEdges(t *testing.T) {
+	s := newScreen(3)
+	s.key("search")
+	s.input("", "zzz\r\n")
+	if s.query != "zzz" || !s.typing || len(s.rows) != 0 {
+		t.Fatalf("paste: query %q, typing %v, %d rows", s.query, s.typing, len(s.rows))
+	}
+	if screen := escapes.ReplaceAllString(strings.Join(s.view(look{}, 80, 24), "\n"), ""); !strings.Contains(screen, "Nothing matches.") || !strings.Contains(screen, "/zzz▏") {
+		t.Errorf("no match:\n%s", screen)
+	}
+	s.key("space") // nothing listed: keys don't panic
+	s.key("delete")
+	if s.ask != nil {
+		t.Error("d with nothing listed asked")
+	}
+	s.input("esc", "")
+	if s.typing || s.query != "" || len(s.rows) != 3 {
+		t.Errorf("esc while typing: typing %v, query %q", s.typing, s.query)
+	}
+	s.key("search")
+	s.input("backspace", "") // on an empty search: closes it
+	if s.typing {
+		t.Error("⌫ on an empty search should close it")
+	}
+	s.key("search")
+	typed(s, "p01")
+	s.input("enter", "")
+	s.key("caches") // a tab switch drops the search
+	if s.query != "" || s.typing {
+		t.Errorf("after switching tabs: query %q", s.query)
+	}
+}
+
+// In the project view the search matches projects' names, not the folders
+// inside them; t switches to matching every folder's path.
+func TestScreenSearchProjects(t *testing.T) {
+	s := &screen{tree: true}
+	proj := func(dir string) *project { return &project{sweep.Project{Dir: "/r/" + dir, Kind: "Node"}, dir} }
+	s.addIn(sweep.Candidate{Path: "/r/shop/node_modules", Size: 5}, "shop/node_modules", proj("shop"))
+	s.addIn(sweep.Candidate{Path: "/r/shop/apps/web/.next", Size: 4}, "shop/apps/web/.next", proj("shop"))
+	s.addIn(sweep.Candidate{Path: "/r/blog/node_modules", Size: 3}, "blog/node_modules", proj("blog"))
+	s.add(sweep.Candidate{Path: "/r/loose/dist", Size: 1}, "loose/dist") // in no project: matched by path
+	s.key("search")
+	typed(s, "sho")
+	if got := shownPaths(s); !slices.Equal(got, []string{"project:/r/shop", "/r/shop/node_modules", "/r/shop/apps/web/.next"}) {
+		t.Fatalf("sho lists %v", got)
+	}
+	s.input("ctrl+u", "")
+	typed(s, "next")
+	if len(s.rows) != 0 {
+		t.Fatalf("next matched a folder inside a project: %v", shownPaths(s))
+	}
+	if screen := escapes.ReplaceAllString(strings.Join(s.view(look{}, 80, 24), "\n"), ""); !strings.Contains(screen, "No project's name matches. Press t") {
+		t.Errorf("no match in the project view:\n%s", screen)
+	}
+	s.input("enter", "")
+	s.key("tree")
+	if got := shownPaths(s); s.tree || !slices.Equal(got, []string{"/r/shop/apps/web/.next"}) {
+		t.Fatalf("t with nothing matching: tree %v, lists %v", s.tree, got)
+	}
+	s.key("tree")
+	s.key("search")
+	s.input("ctrl+u", "")
+	typed(s, "loose")
+	if got := shownPaths(s); !slices.Equal(got, []string{"/r/loose/dist"}) {
+		t.Errorf("loose lists %v", got)
+	}
+	s.input("enter", "")
+	if bar := escapes.ReplaceAllString(s.view(look{}, 80, 24)[23], ""); !strings.Contains(bar, "esc clear") || !strings.Contains(bar, "q quit") {
+		t.Errorf("key bar with a search: %q", bar)
+	}
+}
+
+// End to end: what's typed after / is the search, never a command, and a
+// then d act on what it lists.
+func TestInteractiveSearch(t *testing.T) {
+	root, _, out := keysThen(t, "/svelte\radyq")
+	if _, err := os.Stat(filepath.Join(root, "c/.svelte-kit")); err == nil || targetsLeft(root) != 2 || !strings.Contains(out, "Moved 1 folder to the Trash,") {
+		t.Errorf("left %d, out:\n%q", targetsLeft(root), out)
+	}
+	for _, input := range []string{"/dyq", "/ady\x1b", "/x\r\x1bq"} {
+		root, code, out := keysThen(t, input)
+		if code != 0 || targetsLeft(root) != 3 || !strings.Contains(out, "Nothing moved.") {
+			t.Errorf("%q: code %d, left %d, out:\n%q", input, code, targetsLeft(root), out)
+		}
+	}
+}
