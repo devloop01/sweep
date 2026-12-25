@@ -4,6 +4,15 @@ What changed in each release. Each `## vX.Y.Z` section becomes that
 release's notes on GitHub (see DEVELOPMENT.md, Releasing), so write for
 people who use sweep. Inside a section, use bold lines, not `##` headings.
 
+## v1.4.1
+
+**Fixes**
+- Holding `⌫` to erase a search no longer opens the "Move to Trash?" dialog. On an empty search it now does nothing; `esc` or `enter` closes the search.
+- `d` works on selected folders when the search matches nothing.
+- An error is no longer cut off by the search on the same line, and a long search keeps its end and the number of hidden selected folders in view.
+- Accented names match however macOS stores the accent.
+- `ctrl+w` no longer breaks the search after a no-break or full-width space.
+
 ## v1.4.0
 
 **Search**
