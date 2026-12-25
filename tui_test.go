@@ -1133,7 +1133,7 @@ func TestScreenSearch(t *testing.T) {
 	s.input("ctrl+u", "")
 	typed(s, "doc")
 	s.input("enter", "")
-	if line := escapes.ReplaceAllString(s.searchLine(), ""); line != "/doc · 1 of 4 folders · 1 selected not shown" {
+	if line := escapes.ReplaceAllString(s.searchLine(80), ""); line != "/doc · 1 selected not shown · 1 of 4 folders" {
 		t.Errorf("search line %q", line)
 	}
 	s.key("delete")
@@ -1170,16 +1170,80 @@ func TestScreenSearchEdges(t *testing.T) {
 		t.Errorf("esc while typing: typing %v, query %q", s.typing, s.query)
 	}
 	s.key("search")
-	s.input("backspace", "") // on an empty search: closes it
-	if s.typing {
-		t.Error("⌫ on an empty search should close it")
+	typed(s, "p0")
+	for range 5 { // held down: it must not reach the list, where it deletes
+		s.input("backspace", "")
 	}
-	s.key("search")
+	if !s.typing || s.query != "" {
+		t.Errorf("⌫ on an empty search: typing %v, query %q", s.typing, s.query)
+	}
 	typed(s, "p01")
 	s.input("enter", "")
 	s.key("caches") // a tab switch drops the search
 	if s.query != "" || s.typing {
 		t.Errorf("after switching tabs: query %q", s.query)
+	}
+}
+
+// ctrl+w drops the last word whole, whatever kind of space is before it.
+func TestScreenSearchWord(t *testing.T) {
+	for q, want := range map[string]string{
+		"web": "", "web foo": "web ", "web foo  ": "web ", "web\u00a0foo": "web\u00a0", "web\u3000foo": "web\u3000",
+	} {
+		s := newScreen(1)
+		s.key("search")
+		s.input("", q)
+		if s.input("ctrl+w", ""); s.query != want {
+			t.Errorf("ctrl+w on %q left %q, want %q", q, s.query, want)
+		}
+	}
+}
+
+// An accent matches however the disk and the keyboard encode it.
+func TestScreenSearchAccents(t *testing.T) {
+	for _, name := range []string{"caf\u00e9/dist", "cafe\u0301/dist"} {
+		for _, q := range []string{"caf\u00e9", "cafe\u0301", "CAF\u00c9"} {
+			s := &screen{}
+			s.add(sweep.Candidate{Path: "/r/" + name, Size: 1}, name)
+			s.key("search")
+			if typed(s, q); len(s.rows) != 1 {
+				t.Errorf("%+q doesn't match %+q", q, name)
+			}
+		}
+	}
+}
+
+// d acts on selected folders even when the search lists nothing.
+func TestScreenSearchDeleteHidden(t *testing.T) {
+	s := newScreen(3)
+	s.items[0].selected = true
+	want := []string{s.items[0].cand.Path}
+	s.key("search")
+	typed(s, "zzz")
+	s.input("enter", "")
+	s.key("delete")
+	if len(s.rows) != 0 || !slices.Equal(s.ask, want) {
+		t.Errorf("%d rows, d asked about %v, want %v", len(s.rows), s.ask, want)
+	}
+}
+
+// A search never pushes an error or the hidden selection off the line, and
+// a long query keeps its end, where the typing happens.
+func TestScreenSearchLineFits(t *testing.T) {
+	bottom := func(s *screen) string {
+		lines := s.view(look{}, 80, 24)
+		return escapes.ReplaceAllString(lines[len(lines)-2], "")
+	}
+	s := newScreen(3)
+	s.items[0].selected = true
+	s.key("search")
+	typed(s, strings.Repeat("node_modules ", 10)+"end")
+	if line := bottom(s); !strings.Contains(line, "end▏") || !strings.Contains(line, "1 selected not shown") {
+		t.Errorf("long query: %q", line)
+	}
+	s.message = "kept web/node_modules: it has files git doesn't ignore"
+	if line := bottom(s); !strings.Contains(line, s.message) {
+		t.Errorf("error cut off: %q", line)
 	}
 }
 

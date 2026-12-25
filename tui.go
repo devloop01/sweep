@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -26,6 +27,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/devloop01/sweep/internal/sweep"
+	"golang.org/x/text/unicode/norm"
 )
 
 // The interactive screen: it opens at once and fills in while the scan
@@ -320,15 +322,16 @@ func (s *screen) sort() {
 
 // matcher is what the search lists: in the project view, the folders of
 // projects whose name matches, else folders whose path does. Every word of
-// the query must be in it, in any case.
+// the query must be in it, in any case. macOS paths can hold é as e plus an
+// accent where the keyboard types one character, so both are composed first.
 func (s *screen) matcher() func(item) bool {
-	words := strings.Fields(strings.ToLower(s.query))
+	words := strings.Fields(norm.NFC.String(strings.ToLower(s.query)))
 	return func(it item) bool {
 		name := it.path
 		if s.tree && it.proj != nil {
 			name = it.proj.name
 		}
-		name = strings.ToLower(name)
+		name = norm.NFC.String(strings.ToLower(name))
 		for _, w := range words {
 			if !strings.Contains(name, w) {
 				return false
@@ -359,15 +362,20 @@ func (s *screen) input(k, text string) {
 	case "enter":
 		s.typing = false
 	case "backspace", "ctrl+h":
-		q := []rune(s.query)
-		if len(q) == 0 {
-			s.typing = false // like vim: backspace on an empty search closes it
-			return
+		// On an empty search it does nothing. Closing it would hand the next
+		// backspace of a held key to the list, where it deletes.
+		if q := []rune(s.query); len(q) > 0 {
+			s.search(string(q[:len(q)-1]))
 		}
-		s.search(string(q[:len(q)-1]))
 	case "ctrl+w": // the last word
 		q := strings.TrimRightFunc(s.query, unicode.IsSpace)
-		s.search(q[:strings.LastIndexFunc(q, unicode.IsSpace)+1])
+		i := strings.LastIndexFunc(q, unicode.IsSpace)
+		if i < 0 {
+			s.search("")
+			return
+		}
+		_, n := utf8.DecodeRuneInString(q[i:]) // a no-break space is 2 bytes
+		s.search(q[:i+n])
 	case "ctrl+u":
 		s.search("")
 	case "up", "ctrl+p":
@@ -459,7 +467,9 @@ func (s *screen) key(k string) (del []sweep.Candidate) {
 		s.sort()
 		return nil
 	}
-	if len(s.rows) == 0 || k == "yes" || k == "no" || !s.tree && (k == "left" || k == "right" || k == "next" || k == "prev" || k == "fold") {
+	picked := slices.ContainsFunc(s.items, func(it item) bool { return it.selected && s.inTab(it) })
+	// With nothing listed, d still acts on selected folders the search hides.
+	if len(s.rows) == 0 && !(k == "delete" && picked) || k == "yes" || k == "no" || !s.tree && (k == "left" || k == "right" || k == "next" || k == "prev" || k == "fold") {
 		return nil // keys that do nothing here must not unpin the cursor
 	}
 	if !s.moved {
@@ -568,7 +578,6 @@ func (s *screen) key(k string) (del []sweep.Candidate) {
 		if s.quitting {
 			return nil
 		}
-		picked := slices.ContainsFunc(s.items, func(it item) bool { return it.selected && s.inTab(it) })
 		var here []int
 		if len(s.rows) > 0 {
 			here = s.under()
@@ -1044,11 +1053,20 @@ func (s *screen) view(l look, w, h int) []string {
 	case s.freed > 0:
 		status = good.Render("Moved "+human(s.freed)+" to the Trash") + faint.Render(" · empty it to get the space back")
 	}
-	if line := s.searchLine(); line != "" {
-		if status != "" {
-			line += faint.Render(" · ")
+	// The search goes in front, but after an error, which must not be cut off.
+	left := w - 6 // inside the frame's bottom line
+	if status != "" {
+		left -= ansi.StringWidth(status) + 3
+	}
+	if line := s.searchLine(left); line != "" {
+		switch {
+		case status == "":
+			status = line
+		case s.message != "":
+			status += faint.Render(" · ") + line
+		default:
+			status = line + faint.Render(" · ") + status
 		}
-		status = line + status
 	}
 	if roomy {
 		lines = append(lines, frameBottom(status, w))
@@ -1094,16 +1112,12 @@ func (s *screen) view(l look, w, h int) []string {
 }
 
 // searchLine shows the search, while typing or once kept with enter: the
-// query, how many folders it lists, and how many selected ones it hides
-// (d still acts on those).
-func (s *screen) searchLine() string {
+// query, how many selected folders it hides (d still acts on those), and how
+// many it lists. A long query is cut from the left to fit w columns, down to
+// a few letters; past that the caller cuts the line's end.
+func (s *screen) searchLine(w int) string {
 	if !s.typing && s.query == "" {
 		return ""
-	}
-	q := lipgloss.NewStyle().Foreground(accent).Bold(true)
-	line := q.Render("/") + strong.Render(printable(s.query))
-	if s.typing {
-		line += q.Render("▏")
 	}
 	match := s.matcher()
 	var n, of, hidden int
@@ -1123,13 +1137,18 @@ func (s *screen) searchLine() string {
 	if s.tree && !s.onCaches {
 		what = "folders, by project name"
 	}
-	if s.query != "" {
-		line += faint.Render(fmt.Sprintf(" · %d of %d %s", n, of, what))
+	q := lipgloss.NewStyle().Foreground(accent).Bold(true)
+	var rest string
+	if s.typing {
+		rest = q.Render("▏")
 	}
 	if hidden > 0 {
-		line += warn.Render(fmt.Sprintf(" · %d selected not shown", hidden))
+		rest += warn.Render(fmt.Sprintf(" · %d selected not shown", hidden))
 	}
-	return line
+	if s.query != "" {
+		rest += faint.Render(fmt.Sprintf(" · %d of %d %s", n, of, what))
+	}
+	return q.Render("/") + strong.Render(fit(printable(s.query), max(w-1-ansi.StringWidth(rest), 12))) + rest
 }
 
 // dialog is the confirm box drawn over the list.
